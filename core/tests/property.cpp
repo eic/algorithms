@@ -726,6 +726,17 @@ TEST_CASE("Defaults do not override explicitly set values", "[property]") {
   c.setDefaults({{"int", 12}});
   CHECK(c.m_int == 11);
 
+  // an invalid default is rejected, also if it would not be used, so the outcome does not
+  // depend on whether defaults or explicit values are applied first
+  CHECK_THROWS_AS(c.setDefaults({{"int", 1.5}}), PropertyError);
+  CHECK_THROWS_AS(c.getProperties().at("int").parseDefault("text"), PropertyError);
+  CHECK(c.m_int == 11);
+  CHECK_FALSE(c.getProperties().at("int").isDefault());
+  Config d;
+  CHECK_THROWS_AS(d.setDefaults({{"int", 1.5}}), PropertyError);
+  d.setProperty("int", 11);
+  CHECK(d.m_int == 11);
+
   // a default for a property without a value gives it a value
   c.getProperties().at("double").parseDefault("0.25");
   CHECK(c.hasProperty("double"));

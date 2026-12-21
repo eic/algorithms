@@ -368,7 +368,9 @@ public:
     virtual void parse(std::string_view text) = 0;
     // Set the default value, e.g. a per-instance default from a framework. This also sets
     // the value, unless the value was already set explicitly with set() or parse(), so
-    // defaults and explicit settings can be applied in any order.
+    // defaults and explicit settings can be applied in any order. A default is checked like
+    // an explicit value, also when it is not used: an invalid default throws PropertyError
+    // whether it is applied before or after the explicit value.
     virtual void setDefault(const PropertyValue& v)  = 0;
     virtual void parseDefault(std::string_view text) = 0;
     bool hasValue() const { return m_has_value; }
