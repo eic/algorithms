@@ -11,8 +11,10 @@
 #include <fmt/format.h>
 #include <fmt/ranges.h>
 
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <istream>
 #include <limits>
 #include <ostream>
 #include <sstream>
@@ -367,4 +369,295 @@ TEST_CASE("Properties can be set from lvalues", "[property]") {
 
   c.setProperty("string", chars);
   CHECK(c.m_string == "chars");
+}
+
+namespace {
+
+enum class Sigma { kAbs, kRel };
+std::ostream& operator<<(std::ostream& os, Sigma s) {
+  return os << (s == Sigma::kAbs ? "abs" : "rel");
+}
+std::istream& operator>>(std::istream& is, Sigma& s) {
+  std::string name;
+  is >> name;
+  if (name == "abs") {
+    s = Sigma::kAbs;
+  } else if (name == "rel") {
+    s = Sigma::kRel;
+  } else {
+    is.setstate(std::ios::failbit);
+  }
+  return is;
+}
+
+struct Range {
+  double min{0};
+  double max{0};
+  bool operator==(const Range&) const = default;
+};
+std::ostream& operator<<(std::ostream& os, const Range& r) { return os << r.min << ":" << r.max; }
+std::istream& operator>>(std::istream& is, Range& r) {
+  char colon{};
+  is >> r.min >> colon >> r.max;
+  if (colon != ':') {
+    is.setstate(std::ios::failbit);
+  }
+  return is;
+}
+
+// converts to and from std::string itself, without stream operators
+class Label {
+public:
+  Label() = default;
+  Label(const std::string& text) : m_text{text} {}
+  operator std::string() const { return m_text; }
+  bool operator==(const Label&) const = default;
+
+private:
+  std::string m_text;
+};
+
+// enums with only a name-based operator>> are converted as their underlying integer
+enum Level { kLevelLow, kLevelHigh }; // unscoped: insertable as an integer
+std::istream& operator>>(std::istream& is, Level& l) {
+  std::string name;
+  is >> name;
+  l = name == "high" ? kLevelHigh : kLevelLow;
+  return is;
+}
+enum class Unit { kCm, kMm };
+std::istream& operator>>(std::istream& is, Unit& u) {
+  std::string name;
+  is >> name;
+  u = name == "mm" ? Unit::kMm : Unit::kCm;
+  return is;
+}
+// an unscoped enum with both operators is converted by name
+enum Color { kColorRed, kColorGreen };
+std::ostream& operator<<(std::ostream& os, Color c) {
+  return os << (c == kColorGreen ? "green" : "red");
+}
+std::istream& operator>>(std::istream& is, Color& c) {
+  std::string name;
+  is >> name;
+  if (name == "green") {
+    c = kColorGreen;
+  } else if (name == "red") {
+    c = kColorRed;
+  } else {
+    is.setstate(std::ios::failbit);
+  }
+  return is;
+}
+
+class Extended : public PropertyMixin {
+public:
+  Property<uint8_t> m_byte{this, "byte", 1, ""};
+  Property<float> m_float{this, "float", 0.1f, ""};
+  Property<double> m_double{this, "double", 0.03, ""};
+  Property<Sigma> m_sigma{this, "sigma", Sigma::kAbs, "enum with stream operators"};
+  Property<Mode> m_mode{this, "mode", Mode::kSlow, "enum without stream operators"};
+  Property<std::vector<float>> m_floats{this, "floats", {0.5f, 1.5f}, ""};
+  Property<std::array<double, 2>> m_pair{this, "pair", {1., 2.}, ""};
+  Property<std::array<int, 2>> m_ipair{this, "ipair", {3, 4}, ""};
+  Property<Range> m_range{this, "range", Range{1., 2.}, "streamable struct"};
+  Property<Label> m_label{this, "label", Label{"name"}, "convertible to std::string"};
+  Property<Level> m_level{this, "level", kLevelHigh, "unscoped enum, only operator>>"};
+  Property<Unit> m_unit{this, "unit", Unit::kMm, "scoped enum, only operator>>"};
+  Property<Color> m_color{this, "color", kColorGreen, "unscoped enum, both operators"};
+  Property<std::array<std::string, 1>> m_names{this, "names", {""}, ""};
+};
+
+} // namespace
+
+TEST_CASE("Properties are represented as strings", "[property]") {
+  const Config c;
+  CHECK(c.getPropertyString("bool") == "true");
+  CHECK(c.getPropertyString("int") == "3");
+  CHECK(c.getPropertyString("float") == "1.5");
+  CHECK(c.getPropertyString("string") == "text");
+  CHECK(c.getPropertyString("ints") == "1,2,3");
+  CHECK(c.getPropertyString("strings") == "a,b");
+
+  const Extended e;
+  CHECK(e.getPropertyString("byte") == "1");
+  CHECK(e.getPropertyString("float") == "0.1");
+  CHECK(e.getPropertyString("double") == "0.03");
+  CHECK(e.getPropertyString("sigma") == "abs");
+  CHECK(e.getPropertyString("mode") == "1");
+  CHECK(e.getPropertyString("floats") == "0.5,1.5");
+  CHECK(e.getPropertyString("pair") == "1,2");
+  CHECK(e.getPropertyString("range") == "1:2");
+  CHECK(e.getPropertyString("label") == "name");
+  CHECK(e.getPropertyString("level") == "1");
+  CHECK(e.getPropertyString("unit") == "1");
+  CHECK(e.getPropertyString("color") == "green");
+  CHECK(e.getPropertyString("names") == R"("")");
+}
+
+TEST_CASE("Enums are converted to strings by name only with both stream operators", "[property]") {
+  STATIC_REQUIRE(detail::NamedEnum<Sigma>);
+  STATIC_REQUIRE(detail::NamedEnum<Color>);
+  STATIC_REQUIRE_FALSE(detail::NamedEnum<Mode>);
+  STATIC_REQUIRE_FALSE(detail::NamedEnum<Level>); // operator<< only through int
+  STATIC_REQUIRE_FALSE(detail::NamedEnum<Unit>);
+
+  Extended e;
+  e.setPropertyString("level", "0");
+  CHECK(e.m_level == kLevelLow);
+  e.setPropertyString("unit", "0");
+  CHECK(e.m_unit == Unit::kCm);
+  CHECK_THROWS_AS(e.setPropertyString("unit", "mm"), PropertyError);
+  e.setPropertyString("color", "red");
+  CHECK(e.m_color == kColorRed);
+  CHECK_THROWS_AS(e.setPropertyString("color", "0"), PropertyError);
+  // each property parses its own representation
+  for (const auto& [name, prop] : e.getProperties()) {
+    INFO(name);
+    const auto text = prop.str();
+    prop.parse(text);
+    CHECK(prop.str() == text);
+  }
+
+  // the name-based operator>> exist, but are not used for Properties
+  Level level{kLevelLow};
+  Unit unit{Unit::kCm};
+  std::istringstream{"high"} >> level;
+  std::istringstream{"mm"} >> unit;
+  CHECK(level == kLevelHigh);
+  CHECK(unit == Unit::kMm);
+}
+
+TEST_CASE("Types convertible to and from std::string are Properties", "[property]") {
+  Extended e;
+  CHECK(e.m_label.value() == Label{"name"});
+  CHECK(std::get<std::string>(e.getProperties().at("label").get()) == "name");
+  e.setPropertyString("label", "other");
+  CHECK(e.m_label.value() == Label{"other"});
+  e.setProperty("label", std::string{"third"});
+  CHECK(e.getPropertyString("label") == "third");
+}
+
+TEST_CASE("Sequences of strings are quoted where needed", "[property]") {
+  Config c;
+  const std::vector<std::vector<std::string>> cases{{},
+                                                    {""},
+                                                    {"", ""},
+                                                    {"a,b"},
+                                                    {" padded "},
+                                                    {"\""},
+                                                    {"\"q\" x"},
+                                                    {"back\\slash", "a\"b"},
+                                                    {"a", "", "b"},
+                                                    {"plain", "words"}};
+  for (const auto& strings : cases) {
+    c.setProperty("strings", strings);
+    const auto text = c.getPropertyString("strings");
+    c.setProperty("strings", std::vector<std::string>{"reset"});
+    c.setPropertyString("strings", text);
+    CHECK(c.m_strings.value() == strings);
+  }
+
+  c.setProperty("strings", std::vector<std::string>{"", "a,b", "c"});
+  CHECK(c.getPropertyString("strings") == R"("","a,b",c)");
+  c.setPropertyString("strings", R"( "x\"y" , z ,"")");
+  CHECK(c.m_strings.value() == std::vector<std::string>{"x\"y", "z", ""});
+  c.setPropertyString("strings", "");
+  CHECK(c.m_strings.empty());
+  CHECK_THROWS_AS(c.setPropertyString("strings", R"("unterminated)"), PropertyError);
+  CHECK_THROWS_AS(c.setPropertyString("strings", R"("a"b)"), PropertyError);
+  CHECK_THROWS_AS(c.setPropertyString("strings", R"("a\)"), PropertyError);
+
+  Extended e;
+  e.setPropertyString("names", R"("")");
+  CHECK(e.m_names.value() == std::array<std::string, 1>{""});
+  e.setPropertyString("names", "x");
+  CHECK(e.m_names.value() == std::array<std::string, 1>{"x"});
+  e.setPropertyString("names", R"(" ")");
+  CHECK(e.m_names.value() == std::array<std::string, 1>{" "});
+  CHECK(e.getPropertyString("names") == R"(" ")");
+  CHECK_THROWS_AS(e.setPropertyString("names", ""), PropertyError);
+}
+
+TEST_CASE("Properties are parsed from strings", "[property]") {
+  Config c;
+  c.setPropertyString("bool", "false");
+  c.setPropertyString("int", " -4 ");
+  c.setPropertyString("double", "1e-3");
+  c.setPropertyString("string", " spaced ");
+  c.setPropertyString("ints", "4, 5");
+  c.setPropertyString("strings", "x, y");
+  CHECK(c.m_bool == false);
+  CHECK(c.m_int == -4);
+  CHECK(c.m_double == 1e-3);
+  CHECK(c.m_string == " spaced ");
+  CHECK(c.m_ints.value() == std::vector<int>{4, 5});
+  CHECK(c.m_strings.value() == std::vector<std::string>{"x", "y"});
+  c.setPropertyString("ints", "");
+  CHECK(c.m_ints.empty());
+
+  Extended e;
+  e.setPropertyString("byte", "2");
+  CHECK(e.m_byte == 2); // a number, not the character '2'
+  e.setPropertyString("sigma", "rel");
+  CHECK(e.m_sigma == Sigma::kRel);
+  e.setPropertyString("mode", "0");
+  CHECK(e.m_mode == Mode::kFast);
+  e.setPropertyString("pair", "5,6");
+  CHECK(e.m_pair.value() == std::array<double, 2>{5., 6.});
+  e.setPropertyString("range", "3:4");
+  CHECK(e.m_range.value() == Range{3., 4.});
+
+  CHECK_THROWS_WITH(c.setPropertyString("int", "1.5"), "Property 'int': cannot parse '1.5'");
+  CHECK_THROWS_AS(c.setPropertyString("int", "abc"), PropertyError);
+  CHECK_THROWS_AS(c.setPropertyString("bool", "yes"), PropertyError);
+  CHECK_THROWS_AS(e.setPropertyString("byte", "256"), PropertyError);
+  CHECK_THROWS_AS(e.setPropertyString("sigma", "relative"), PropertyError);
+  CHECK_THROWS_AS(e.setPropertyString("pair", "1"), PropertyError);
+  CHECK_THROWS_AS(e.setPropertyString("range", "3-4"), PropertyError);
+  // a sign after '+'
+  CHECK_THROWS_AS(c.setPropertyString("int", "+-4"), PropertyError);
+  CHECK_THROWS_AS(c.setPropertyString("int", "++4"), PropertyError);
+  CHECK_THROWS_AS(c.setPropertyString("uint", "+-4"), PropertyError);
+  CHECK_THROWS_AS(c.setPropertyString("double", "+-0.5"), PropertyError);
+  CHECK_THROWS_AS(c.setPropertyString("double", "+"), PropertyError);
+  // failed parsing leaves the value unchanged
+  CHECK(c.m_int == -4);
+  CHECK(e.m_pair.value() == std::array<double, 2>{5., 6.});
+  c.setPropertyString("int", "+4");
+  CHECK(c.m_int == 4);
+  c.setPropertyString("double", " +0.5");
+  CHECK(c.m_double == 0.5);
+}
+
+TEST_CASE("Properties of further types map onto PropertyValue alternatives", "[property]") {
+  STATIC_REQUIRE(std::is_same_v<Prop<std::vector<float>>::impl_type, std::vector<double>>);
+  STATIC_REQUIRE(std::is_same_v<Prop<std::array<double, 2>>::impl_type, std::vector<double>>);
+  STATIC_REQUIRE(std::is_same_v<Prop<std::array<int, 2>>::impl_type, std::vector<int64_t>>);
+  STATIC_REQUIRE(std::is_same_v<Prop<Range>::impl_type, std::string>);
+  // unchanged representations
+  STATIC_REQUIRE(std::is_same_v<Prop<std::vector<int>>::impl_type, std::vector<int32_t>>);
+  STATIC_REQUIRE(std::is_same_v<Prop<Sigma>::impl_type, int64_t>);
+
+  Extended e;
+  CHECK(std::get<std::vector<double>>(e.getProperties().at("pair").get()) ==
+        std::vector<double>{1., 2.});
+  CHECK(std::get<std::string>(e.getProperties().at("range").get()) == "1:2");
+
+  e.setProperty("pair", std::vector<double>{7., 8.});
+  CHECK(e.m_pair.value() == std::array<double, 2>{7., 8.});
+  e.setProperty("pair", std::array<double, 2>{9., 10.});
+  CHECK(e.m_pair.value() == std::array<double, 2>{9., 10.});
+  CHECK_THROWS_WITH(e.setProperty("pair", std::vector<double>{1., 2., 3.}),
+                    "Property 'pair': 3 elements given, 2 required");
+  e.setProperty("floats", std::vector<double>{2.5});
+  CHECK(e.m_floats.value() == std::vector<float>{2.5f});
+  CHECK_THROWS_WITH(e.setProperty("floats", std::vector<double>{1e300}),
+                    "Property 'floats': element 1e+300 out of range");
+  CHECK(e.m_floats.value() == std::vector<float>{2.5f});
+  e.setProperty("range", Range{5., 6.});
+  CHECK(e.m_range.value() == Range{5., 6.});
+  e.setProperty("range", std::string{"7:8"});
+  CHECK(e.m_range.value() == Range{7., 8.});
+  CHECK_THROWS_AS(e.setProperty("range", std::string{"bad"}), PropertyError);
 }
