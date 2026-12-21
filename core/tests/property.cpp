@@ -11,7 +11,9 @@
 #include <fmt/format.h>
 #include <fmt/ranges.h>
 
+#include <cmath>
 #include <cstdint>
+#include <limits>
 #include <ostream>
 #include <sstream>
 #include <stdexcept>
@@ -116,7 +118,15 @@ TEST_CASE("Properties reject unknown names and wrong types", "[property]") {
   CHECK_THROWS_AS(c.setProperty("ints", std::vector<double>{1.5}), PropertyError);
   CHECK_THROWS_AS(c.getProperty<bool>("int"), PropertyError);
   CHECK_THROWS_WITH(c.setProperty("int", 1.5),
-                    "Property 'int' cannot be set from a value of this type");
+                    "Property 'int' of type int cannot be set from a value of type double");
+  CHECK_THROWS_WITH(c.setProperty("ints", std::vector<double>{1.5}),
+                    "Property 'ints' of type std::vector<int> cannot be set from a value of "
+                    "type std::vector<double>");
+  CHECK_THROWS_WITH(c.getProperty<bool>("int"), "Property 'int' of type int cannot be "
+                                                "retrieved as bool");
+  CHECK_THROWS_WITH(c.getProperty<std::vector<std::string>>("ints"),
+                    "Property 'ints' of type std::vector<int> cannot be retrieved as "
+                    "std::vector<std::string>");
 }
 
 TEST_CASE("Properties convert values without loss", "[property]") {
@@ -147,6 +157,63 @@ TEST_CASE("Properties convert values without loss", "[property]") {
   CHECK(c.getProperty<int32_t>("uint") == 7);
   c.setProperty("int", -1);
   CHECK_THROWS_AS(c.getProperty<uint32_t>("int"), PropertyError);
+}
+
+TEST_CASE("Properties reject integers not exactly representable as floating point", "[property]") {
+  Config c;
+
+  // double has a 53-bit mantissa
+  constexpr int64_t two53 = int64_t{1} << 53;
+  c.setProperty("double", two53);
+  CHECK(c.m_double == 9007199254740992.0);
+  c.setProperty("double", -two53);
+  CHECK(c.m_double == -9007199254740992.0);
+  c.setProperty("double", int64_t{1} << 62); // large, but exactly representable
+  CHECK(c.m_double == 4611686018427387904.0);
+  c.setProperty("double", std::numeric_limits<int64_t>::min());
+  CHECK(c.m_double == -9223372036854775808.0);
+  CHECK_THROWS_AS(c.setProperty("double", two53 + 1), PropertyError);
+  CHECK_THROWS_AS(c.setProperty("double", -two53 - 1), PropertyError);
+  CHECK_THROWS_AS(c.setProperty("double", std::numeric_limits<int64_t>::max()), PropertyError);
+  CHECK_THROWS_AS(c.setProperty("double", std::numeric_limits<uint64_t>::max()), PropertyError);
+  CHECK(c.m_double == -9223372036854775808.0);
+
+  // float has a 24-bit mantissa
+  c.setProperty("int", 1 << 24);
+  CHECK(c.getProperty<float>("int") == 16777216.0f);
+  c.setProperty("int", (1 << 24) + 1);
+  CHECK_THROWS_AS(c.getProperty<float>("int"), PropertyError);
+  c.setProperty("int", std::numeric_limits<int>::max());
+  CHECK_THROWS_AS(c.getProperty<float>("int"), PropertyError);
+}
+
+TEST_CASE("Properties convert floating point values without loss", "[property]") {
+  Config c;
+
+  // values that are unchanged by the conversion from double to float
+  c.setProperty("double", 0.5);
+  CHECK(c.getProperty<float>("double") == 0.5f);
+  c.setProperty("double", std::numeric_limits<double>::infinity());
+  CHECK(c.getProperty<float>("double") == std::numeric_limits<float>::infinity());
+  c.setProperty("double", std::numeric_limits<double>::quiet_NaN());
+  CHECK(std::isnan(c.getProperty<float>("double")));
+
+  // values that would be rounded or overflow
+  c.setProperty("double", 0.1);
+  CHECK_THROWS_AS(c.getProperty<float>("double"), PropertyError);
+  c.setProperty("double", 1e300);
+  CHECK_THROWS_AS(c.getProperty<float>("double"), PropertyError);
+
+  // a Property<float> is set from a double rounded to the nearest float, and its value
+  // is retrieved again as that float
+  c.setProperty("float", 0.1);
+  CHECK(c.m_float == 0.1f);
+  CHECK(c.getProperty<float>("float") == 0.1f);
+  CHECK(c.getProperty<double>("float") == static_cast<double>(0.1f));
+  CHECK_THROWS_WITH(c.setProperty("float", 1e300), "Property 'float': value 1e+300 out of range");
+  CHECK(c.m_float == 0.1f);
+  c.setProperty("float", -std::numeric_limits<double>::infinity());
+  CHECK(c.m_float == -std::numeric_limits<float>::infinity());
 }
 
 TEST_CASE("Properties check the range of their declared type", "[property]") {

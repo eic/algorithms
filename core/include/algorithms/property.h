@@ -7,12 +7,16 @@
 //
 #pragma once
 
+#include <bit>
+#include <cmath>
 #include <concepts>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <optional>
 #include <string>
 #include <type_traits>
+#include <typeinfo>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -20,6 +24,7 @@
 #include <fmt/format.h>
 #include <fmt/ranges.h>
 
+#include <algorithms/detail/demangle.h>
 #include <algorithms/detail/upcast.h>
 #include <algorithms/error.h>
 #include <algorithms/name.h>
@@ -43,10 +48,42 @@ namespace detail {
   template <class T> struct is_std_vector : std::false_type {};
   template <class T, class A> struct is_std_vector<std::vector<T, A>> : std::true_type {};
 
+  // Readable type name for error messages
+  template <class T> std::string type_name() {
+    if constexpr (std::is_same_v<T, std::string>) {
+      return "std::string";
+    } else if constexpr (is_std_vector<T>::value) {
+      return fmt::format("std::vector<{}>", type_name<typename T::value_type>());
+    } else {
+      return demangledName<T>();
+    }
+  }
+  inline std::string type_name(const PropertyValue& value) {
+    return std::visit([](const auto& v) { return type_name<std::decay_t<decltype(v)>>(); }, value);
+  }
+
+  // Whether an integer is exactly representable in the floating point type To, i.e. its
+  // significant bits (without trailing zeros) fit in the mantissa of To
+  template <class To, class From> bool is_exactly_representable(From from) {
+    using U = std::make_unsigned_t<From>;
+    U magnitude{static_cast<U>(from)};
+    if constexpr (std::is_signed_v<From>) {
+      if (from < 0) {
+        magnitude = static_cast<U>(U{0} - magnitude); // also for the most negative value
+      }
+    }
+    if (magnitude == 0) {
+      return true;
+    }
+    return std::bit_width(static_cast<U>(magnitude >> std::countr_zero(magnitude))) <=
+           std::numeric_limits<To>::digits;
+  }
+
   // Lossless conversion between PropertyValue alternatives: identical types, integers to
-  // integers within range, integers to floating point, and element-wise for vectors.
-  // bool only converts to and from bool. Returns std::nullopt if the conversion would
-  // change the type category or lose information.
+  // integers within range, integers to floating point if exactly representable, floating
+  // point to floating point if the value is unchanged (e.g. 0.5 but not 0.1 from double to
+  // float), and element-wise for vectors. bool only converts to and from bool. Returns
+  // std::nullopt if the conversion would change the type category or lose information.
   template <class To, class From> std::optional<To> convert_lossless(const From& from) {
     if constexpr (std::is_same_v<To, From>) {
       return from;
@@ -57,8 +94,24 @@ namespace detail {
         return static_cast<To>(from);
       }
       return std::nullopt;
-    } else if constexpr (std::is_floating_point_v<To> && std::is_arithmetic_v<From>) {
-      return static_cast<To>(from);
+    } else if constexpr (std::is_floating_point_v<To> && std::is_integral_v<From>) {
+      if (is_exactly_representable<To>(from)) {
+        return static_cast<To>(from);
+      }
+      return std::nullopt;
+    } else if constexpr (std::is_floating_point_v<To> && std::is_floating_point_v<From>) {
+      if (std::isnan(from)) {
+        return std::numeric_limits<To>::quiet_NaN();
+      }
+      // range check first, as converting a finite value out of range is undefined
+      if (std::isfinite(from) && std::abs(from) > std::numeric_limits<To>::max()) {
+        return std::nullopt;
+      }
+      const auto to = static_cast<To>(from);
+      if (static_cast<From>(to) == from) {
+        return to;
+      }
+      return std::nullopt;
     } else if constexpr (is_std_vector<To>::value && is_std_vector<From>::value) {
       To to;
       to.reserve(from.size());
@@ -79,6 +132,20 @@ namespace detail {
   template <class To> std::optional<To> convert_lossless(const PropertyValue& value) {
     return std::visit([](const auto& from) { return convert_lossless<To>(from); }, value);
   }
+
+  // Whether a value of a PropertyValue alternative is in the range of the declared type T,
+  // e.g. an int64_t for a Property<uint8_t>, or a double for a Property<float>. Floating
+  // point values within range are rounded to the nearest value of a narrower type T.
+  template <class T, class From> bool in_declared_range(const From& from) {
+    if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool> && std::is_integral_v<From> &&
+                  !std::is_same_v<From, bool>) {
+      return std::in_range<T>(from);
+    } else if constexpr (std::is_floating_point_v<T> && std::is_floating_point_v<From>) {
+      return !std::isfinite(from) || std::abs(from) <= std::numeric_limits<T>::max();
+    } else {
+      return true;
+    }
+  }
 } // namespace detail
 
 // Configuration/property handling
@@ -96,8 +163,8 @@ public:
     const auto& prop = m_props.at(name);
     const auto value = detail::convert_lossless<T>(prop.get());
     if (!value) {
-      throw PropertyError(
-          fmt::format("Property '{}' cannot be retrieved as the requested type", name));
+      throw PropertyError(fmt::format("Property '{}' of type {} cannot be retrieved as {}", name,
+                                      prop.typeName(), detail::type_name<T>()));
     }
     return *value;
   }
@@ -150,6 +217,8 @@ public:
         : NameMixin{name, description} {}
     virtual void set(const PropertyValue& v) = 0;
     virtual PropertyValue get() const        = 0;
+    // Name of the declared value type, for error messages
+    virtual std::string typeName() const = 0;
     bool hasValue() const { return m_has_value; }
 
   protected:
@@ -185,19 +254,18 @@ public:
     // Only settable by explicitly calling the ::set() member function
     // as we want the Property to mostly act as if it is constant.
     // Accepts any PropertyValue that converts without loss to the value type (e.g. an
-    // int32_t for a Property<std::size_t>, or an integer for a Property<double>).
+    // int32_t for a Property<std::size_t>, or an integer for a Property<double>). A
+    // Property<float> is set from a double, rounded to the nearest float.
     virtual void set(const PropertyValue& v) {
       const auto converted = detail::convert_lossless<impl_type>(v);
       if (!converted) {
-        throw PropertyError(
-            fmt::format("Property '{}' cannot be set from a value of this type", name()));
+        throw PropertyError(fmt::format("Property '{}' of type {} cannot be set from a value of "
+                                        "type {}",
+                                        name(), typeName(), detail::type_name(v)));
       }
-      if constexpr (std::is_integral_v<value_type> && !std::is_same_v<value_type, bool> &&
-                    std::is_integral_v<impl_type>) {
-        if (!std::in_range<value_type>(*converted)) {
-          throw PropertyError(fmt::format("Property '{}': value {} out of range", name(),
-                                          *converted));
-        }
+      if (!detail::in_declared_range<value_type>(*converted)) {
+        throw PropertyError(
+            fmt::format("Property '{}': value {} out of range", name(), *converted));
       }
       m_value     = static_cast<value_type>(*converted);
       m_has_value = true;
@@ -205,6 +273,7 @@ public:
     // virtual getter for use from PropertyBase - use ::value() instead for direct member
     // access
     virtual PropertyValue get() const { return static_cast<impl_type>(m_value); }
+    virtual std::string typeName() const { return detail::type_name<value_type>(); }
 
     // Direct access to the value. Use this one whenever possible (or go through the
     // automatic casting)
